@@ -15,7 +15,7 @@ from app.channels.base import ChannelParseError
 from app.channels.registry import ChannelNotRegisteredError, get_channel_registry
 from app.core.config import get_settings
 from app.core.db import get_session
-from app.modules.apikey.deps import build_job_metadata, enforce_rate_limits, require_api_key, resolve_agent_or_404
+from app.modules.apikey.deps import authorize_agent, build_job_metadata, enforce_rate_limits, require_api_key
 from app.modules.apikey.models import ApiKey
 from app.modules.webhook import jobs as job_helpers
 from app.modules.webhook.schemas import JobStatusRead, WebhookAck
@@ -54,7 +54,7 @@ async def receive_webhook(
 
     await enforce_rate_limits(redis, api_key, message.session_id, settings)
 
-    agent = await resolve_agent_or_404(session, message.agent_id)
+    agent = await authorize_agent(session, api_key, message.agent_id)
 
     metadata = build_job_metadata(message.metadata, api_key)
 

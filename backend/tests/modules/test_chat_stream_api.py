@@ -30,10 +30,23 @@ async def _create_agent(client, admin_auth_header, domain_id, *, name="Test Agen
     return resp.json()
 
 
-async def _create_api_key(client, admin_auth_header, *, name="Test App", rate_limit_per_minute=None):
-    payload: dict = {"name": name}
+async def _create_api_key(
+    client,
+    admin_auth_header,
+    *,
+    name="Test App",
+    rate_limit_per_minute=None,
+    agent_ids=None,
+    all_agents=True,
+):
+    """``all_agents=True`` by default so the tests that are not about scope read
+    the same as before; pass ``agent_ids`` (and ``all_agents=False``) to build a
+    key that may only reach the agents it was issued for."""
+    payload: dict = {"name": name, "all_agents": all_agents}
     if rate_limit_per_minute is not None:
         payload["rate_limit_per_minute"] = rate_limit_per_minute
+    if agent_ids is not None:
+        payload["agent_ids"] = agent_ids
     resp = await client.post("/api/api-keys", json=payload, headers=admin_auth_header)
     assert resp.status_code == 201, resp.text
     return resp.json()
@@ -616,3 +629,80 @@ async def test_history_too_long_returns_422(client, admin_auth_header, api_key_h
         headers=api_key_header,
     )
     assert resp.status_code == 422
+
+
+# ---- Agent scope (B9(c)) ----
+
+
+async def test_agent_outside_key_scope_returns_404_and_enqueues_nothing(
+    client, admin_auth_header, monkeypatch
+):
+    """A key issued for one agent must not reach another.
+
+    404, not 403: the same answer an unknown agent gets, so a caller cannot use
+    the status code to enumerate which agents exist — the rule this file already
+    applies to malformed ids.
+    """
+    domain = await _create_domain(client, admin_auth_header)
+    mine = await _create_agent(client, admin_auth_header, domain["id"], name="Widget agent")
+    theirs = await _create_agent(client, admin_auth_header, domain["id"], name="HR agent")
+
+    key = await _create_api_key(
+        client, admin_auth_header, agent_ids=[mine["id"]], all_agents=False
+    )
+
+    fake_redis = _patch_fake_redis(monkeypatch)
+    enqueue_calls = _patch_enqueue(monkeypatch, fake_redis)
+
+    resp = await client.post(
+        "/api/chat/stream",
+        json={"agent_id": theirs["id"], "message": "cho tôi xem bảng lương"},
+        headers={"X-API-Key": key["key"]},
+    )
+
+    assert resp.status_code == 404
+    # The job must never reach the queue: a refused request that still enqueues
+    # work has already spent the LLM call it was refused for.
+    assert enqueue_calls == []
+
+
+async def test_key_scoped_to_the_agent_can_stream(client, admin_auth_header, monkeypatch):
+    domain = await _create_domain(client, admin_auth_header)
+    agent = await _create_agent(client, admin_auth_header, domain["id"])
+    key = await _create_api_key(
+        client, admin_auth_header, agent_ids=[agent["id"]], all_agents=False
+    )
+
+    fake_redis = _patch_fake_redis(monkeypatch)
+    _patch_enqueue(monkeypatch, fake_redis)
+
+    from app.modules.chat.service import sse_frame
+
+    async def _mock_relay(pubsub):
+        yield sse_frame({"type": "done", "reply": "hi", "session_id": "s", "iterations": 1, "stopped_on": "final_answer"})
+
+    monkeypatch.setattr("app.modules.chat.router.relay_job_events", _mock_relay)
+
+    resp = await client.post(
+        "/api/chat/stream",
+        json={"agent_id": agent["id"], "message": "hello"},
+        headers={"X-API-Key": key["key"]},
+    )
+    assert resp.status_code == 200
+
+
+async def test_unscoped_key_reaches_no_agent(client, admin_auth_header, monkeypatch):
+    domain = await _create_domain(client, admin_auth_header)
+    agent = await _create_agent(client, admin_auth_header, domain["id"])
+    key = await _create_api_key(client, admin_auth_header, all_agents=False)
+
+    fake_redis = _patch_fake_redis(monkeypatch)
+    enqueue_calls = _patch_enqueue(monkeypatch, fake_redis)
+
+    resp = await client.post(
+        "/api/chat/stream",
+        json={"agent_id": agent["id"], "message": "hi"},
+        headers={"X-API-Key": key["key"]},
+    )
+    assert resp.status_code == 404
+    assert enqueue_calls == []

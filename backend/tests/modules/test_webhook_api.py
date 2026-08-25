@@ -23,10 +23,15 @@ async def _create_agent(client, admin_auth_header, domain_id, *, name="Test Agen
     return resp.json()
 
 
-async def _create_api_key(client, admin_auth_header, *, name="Test App", rate_limit_per_minute=None):
-    payload: dict = {"name": name}
+async def _create_api_key(
+    client, admin_auth_header, *, name="Test App", rate_limit_per_minute=None, agent_ids=None, all_agents=True
+):
+    """``all_agents=True`` mặc định để các test không nói về scope đọc y như cũ."""
+    payload: dict = {"name": name, "all_agents": all_agents}
     if rate_limit_per_minute is not None:
         payload["rate_limit_per_minute"] = rate_limit_per_minute
+    if agent_ids is not None:
+        payload["agent_ids"] = agent_ids
     resp = await client.post("/api/api-keys", json=payload, headers=admin_auth_header)
     assert resp.status_code == 201, resp.text
     return resp.json()
@@ -346,3 +351,48 @@ async def test_job_status_not_found_returns_404(client, api_key_header, monkeypa
 
     resp = await client.get("/api/jobs/missing", headers=api_key_header)
     assert resp.status_code == 404
+
+
+# ---- Agent scope (B9(c)) ----
+
+
+async def test_agent_outside_key_scope_returns_404_and_enqueues_nothing(
+    client, admin_auth_header, monkeypatch
+):
+    """The webhook is the other door into the same job queue, so it has to
+    enforce the same scope as ``/api/chat/stream`` — a fix applied to only one
+    of the two doors is not a fix."""
+    domain = await _create_domain(client, admin_auth_header)
+    mine = await _create_agent(client, admin_auth_header, domain["id"], name="Widget agent")
+    theirs = await _create_agent(client, admin_auth_header, domain["id"], name="HR agent")
+    key = await _create_api_key(
+        client, admin_auth_header, agent_ids=[mine["id"]], all_agents=False
+    )
+    calls = _patch_enqueue(monkeypatch)
+
+    resp = await client.post(
+        "/api/webhooks/generic",
+        json={"agent_id": theirs["id"], "session_id": "s1", "message": "bảng lương"},
+        headers={"X-API-Key": key["key"]},
+    )
+
+    assert resp.status_code == 404
+    assert calls == []
+
+
+async def test_scoped_key_still_reaches_its_own_agent(client, admin_auth_header, monkeypatch):
+    domain = await _create_domain(client, admin_auth_header)
+    agent = await _create_agent(client, admin_auth_header, domain["id"])
+    key = await _create_api_key(
+        client, admin_auth_header, agent_ids=[agent["id"]], all_agents=False
+    )
+    calls = _patch_enqueue(monkeypatch)
+
+    resp = await client.post(
+        "/api/webhooks/generic",
+        json={"agent_id": agent["id"], "session_id": "s1", "message": "hello"},
+        headers={"X-API-Key": key["key"]},
+    )
+
+    assert resp.status_code == 202, resp.text
+    assert len(calls) == 1

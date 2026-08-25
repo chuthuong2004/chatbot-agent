@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.db import get_session
-from app.modules.apikey.deps import build_job_metadata, enforce_rate_limits, require_api_key, resolve_agent_or_404
+from app.modules.apikey.deps import authorize_agent, build_job_metadata, enforce_rate_limits, require_api_key
 from app.modules.apikey.models import ApiKey
 from app.modules.chat import jobs as job_helpers
 from app.modules.chat.schemas import ChatStreamRequest
@@ -46,7 +46,7 @@ async def stream_chat(
 
     await enforce_rate_limits(redis, api_key, session_id, settings)
 
-    agent = await resolve_agent_or_404(session, body.agent_id)
+    agent = await authorize_agent(session, api_key, body.agent_id)
 
     # Generate job_id and subscribe BEFORE enqueueing
     # (critical ordering to avoid missing messages published by the worker)

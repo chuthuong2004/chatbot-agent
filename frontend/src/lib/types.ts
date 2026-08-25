@@ -155,6 +155,10 @@ export interface ApiKey {
   name: string;
   key_prefix: string;
   rate_limit_per_minute?: number | null;
+  /** Agents this key may call. Empty + all_agents false = the key reaches nothing. */
+  agent_ids: string[];
+  /** Deliberate wildcard: every agent, now and future. */
+  all_agents: boolean;
   created_at: string;
   revoked_at?: string | null;
 }
@@ -162,6 +166,12 @@ export interface ApiKey {
 export interface CreateApiKeyInput {
   name: string;
   rate_limit_per_minute?: number;
+  agent_ids?: string[];
+  all_agents?: boolean;
+}
+
+export interface SetApiKeyAgentsInput {
+  agent_ids: string[];
 }
 
 export interface CreateApiKeyResponse {

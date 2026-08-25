@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.db import get_session
-from app.modules.apikey.deps import require_api_key, resolve_agent_or_404
+from app.modules.apikey.deps import authorize_agent, require_api_key
 from app.modules.apikey.models import ApiKey
 from app.modules.conversation import service as conversation_service
 from app.modules.conversation.schemas import ChatMessageRead, ConversationMessagesRead
@@ -34,7 +34,7 @@ async def list_conversation_messages(
     api_key: ApiKey = Depends(require_api_key),
 ) -> ConversationMessagesRead:
     settings = get_settings()
-    agent = await resolve_agent_or_404(session, agent_id)
+    agent = await authorize_agent(session, api_key, agent_id)
 
     effective_limit = min(limit or settings.CHAT_HISTORY_LIMIT, _MAX_LIMIT)
     rows = await conversation_service.list_messages(session, agent.id, session_id, effective_limit)

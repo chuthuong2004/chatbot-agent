@@ -10,7 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.db import get_session
 from app.core.security import require_admin
 from app.modules.apikey import service
-from app.modules.apikey.schemas import ApiKeyCreate, ApiKeyCreateResponse, ApiKeyRead
+from app.modules.apikey.schemas import (
+    ApiKeyCreate,
+    ApiKeyCreateResponse,
+    ApiKeyRead,
+    SetApiKeyAgents,
+)
 
 router = APIRouter(
     prefix="/api/api-keys", tags=["api-keys"], dependencies=[Depends(require_admin)]
@@ -21,14 +26,19 @@ router = APIRouter(
 async def create_api_key(
     data: ApiKeyCreate, session: AsyncSession = Depends(get_session)
 ) -> ApiKeyCreateResponse:
-    api_key, raw_key = await service.create_api_key(session, data)
+    try:
+        api_key, raw_key = await service.create_api_key(session, data)
+    except service.ApiKeyValidationError as exc:
+        # 404, like the agent endpoints do for an unknown id: the caller named a
+        # resource that is not there, and nothing was created.
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return ApiKeyCreateResponse(id=api_key.id, name=api_key.name, key=raw_key)
 
 
 @router.get("", response_model=list[ApiKeyRead])
 async def list_api_keys(session: AsyncSession = Depends(get_session)) -> list[ApiKeyRead]:
     api_keys = await service.list_api_keys(session)
-    return [ApiKeyRead.model_validate(k) for k in api_keys]
+    return [ApiKeyRead.from_api_key(k) for k in api_keys]
 
 
 @router.post("/{api_key_id}/revoke", response_model=ApiKeyRead)
@@ -39,4 +49,21 @@ async def revoke_api_key(
         api_key = await service.revoke_api_key(session, api_key_id)
     except service.ApiKeyNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="API key not found") from exc
-    return ApiKeyRead.model_validate(api_key)
+    return ApiKeyRead.from_api_key(api_key)
+
+
+@router.put("/{api_key_id}/agents", response_model=ApiKeyRead)
+async def set_api_key_agents(
+    api_key_id: uuid.UUID,
+    data: SetApiKeyAgents,
+    session: AsyncSession = Depends(get_session),
+) -> ApiKeyRead:
+    """Set which agents a key may use — the scope that closed the "any valid key
+    reaches any agent" hole. Mirrors ``PUT /api/agents/{id}/domains``."""
+    try:
+        api_key = await service.set_api_key_agents(session, api_key_id, data.agent_ids)
+    except service.ApiKeyNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="API key not found") from exc
+    except service.ApiKeyValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return ApiKeyRead.from_api_key(api_key)

@@ -133,10 +133,16 @@ def admin_auth_header() -> dict[str, str]:
 @pytest_asyncio.fixture
 async def api_key_header(client: AsyncClient, admin_auth_header: dict[str, str]) -> dict[str, str]:
     """Creates a fresh active API key through the admin API and returns the
-    ``X-API-Key`` header ready to attach to a webhook/job request."""
+    ``X-API-Key`` header ready to attach to a webhook/job request.
+
+    ``all_agents`` because this fixture stands for "a valid app key", and the
+    test using it creates its agent *after* the fixture has run — there is no
+    agent id to scope to yet. Tests that are about the scope itself create their
+    own key with an explicit ``agent_ids`` list; see ``test_apikey_api.py``.
+    """
     resp = await client.post(
         "/api/api-keys",
-        json={"name": "Test App"},
+        json={"name": "Test App", "all_agents": True},
         headers=admin_auth_header,
     )
     assert resp.status_code == 201, resp.text

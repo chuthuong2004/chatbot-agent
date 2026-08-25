@@ -2,7 +2,15 @@
 
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { toast } from "sonner";
-import { AlertTriangleIcon, CopyIcon, KeyRoundIcon, Loader2Icon, Plus } from "lucide-react";
+import {
+  AlertTriangleIcon,
+  CheckIcon,
+  CopyIcon,
+  KeyRoundIcon,
+  Loader2Icon,
+  Plus,
+  ShieldIcon,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -34,19 +42,88 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { ApiError, createApiKey, listApiKeys, revokeApiKey } from "@/lib/api";
-import type { ApiKey } from "@/lib/types";
+import {
+  ApiError,
+  createApiKey,
+  listAgents,
+  listApiKeys,
+  revokeApiKey,
+  setApiKeyAgents,
+} from "@/lib/api";
+import type { Agent, ApiKey } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 interface CreateFormState {
   name: string;
   rateLimitPerMinute: string;
+  /** Agents this key may call. Empty + allAgents false = the key reaches nothing. */
+  agentIds: string[];
+  allAgents: boolean;
 }
 
-const EMPTY_FORM: CreateFormState = { name: "", rateLimitPerMinute: "" };
+const EMPTY_FORM: CreateFormState = {
+  name: "",
+  rateLimitPerMinute: "",
+  agentIds: [],
+  allAgents: false,
+};
+
+function toggleId(ids: string[], id: string): string[] {
+  return ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id];
+}
+
+/** Chip list of agents — same control the agents page uses for domains, so
+ *  "pick some of these" looks the same wherever it appears. */
+function AgentPicker({
+  agents,
+  selected,
+  disabled = false,
+  onToggle,
+}: {
+  agents: Agent[];
+  selected: string[];
+  disabled?: boolean;
+  onToggle: (id: string) => void;
+}) {
+  if (agents.length === 0) {
+    return <p className="text-xs text-muted-foreground">No agents yet.</p>;
+  }
+  return (
+    <div className="flex max-h-48 flex-wrap gap-1.5 overflow-y-auto pt-1">
+      {agents.map((agent) => {
+        const isSelected = selected.includes(agent.id);
+        return (
+          <button
+            key={agent.id}
+            type="button"
+            aria-pressed={isSelected}
+            disabled={disabled}
+            onClick={() => onToggle(agent.id)}
+            className={cn(
+              "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
+              disabled && "opacity-40",
+              isSelected
+                ? "border-primary bg-primary text-primary-foreground"
+                : "border-input bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground"
+            )}
+          >
+            {isSelected ? <CheckIcon className="size-3" /> : null}
+            {agent.name}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 export default function ApiKeysPage() {
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([]);
+  const [agents, setAgents] = useState<Agent[]>([]);
   const [loading, setLoading] = useState(true);
+
+  const [scopeTarget, setScopeTarget] = useState<ApiKey | null>(null);
+  const [scopeIds, setScopeIds] = useState<string[]>([]);
+  const [savingScope, setSavingScope] = useState(false);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createForm, setCreateForm] = useState<CreateFormState>(EMPTY_FORM);
@@ -59,8 +136,9 @@ export default function ApiKeysPage() {
   async function refresh() {
     setLoading(true);
     try {
-      const data = await listApiKeys();
+      const [data, agentList] = await Promise.all([listApiKeys(), listAgents()]);
       setApiKeys(data);
+      setAgents(agentList);
     } catch (err) {
       if (err instanceof ApiError && err.status !== 401) {
         toast.error("Failed to load API keys", { description: err.message });
@@ -75,8 +153,11 @@ export default function ApiKeysPage() {
     (async () => {
       setLoading(true);
       try {
-        const data = await listApiKeys();
-        if (!cancelled) setApiKeys(data);
+        const [data, agentList] = await Promise.all([listApiKeys(), listAgents()]);
+        if (!cancelled) {
+          setApiKeys(data);
+          setAgents(agentList);
+        }
       } catch (err) {
         if (!cancelled && err instanceof ApiError && err.status !== 401) {
           toast.error("Failed to load API keys", { description: err.message });
@@ -89,6 +170,11 @@ export default function ApiKeysPage() {
       cancelled = true;
     };
   }, []);
+
+  const agentNameById = useMemo(
+    () => new Map(agents.map((a) => [a.id, a.name] as const)),
+    [agents]
+  );
 
   const sortedKeys = useMemo(
     () =>
@@ -114,6 +200,8 @@ export default function ApiKeysPage() {
       const response = await createApiKey({
         name: createForm.name.trim(),
         rate_limit_per_minute: rateLimit ? Number(rateLimit) : undefined,
+        agent_ids: createForm.allAgents ? [] : createForm.agentIds,
+        all_agents: createForm.allAgents,
       });
       setCreatedKey(response.key);
       toast.success("API key created");
@@ -133,6 +221,23 @@ export default function ApiKeysPage() {
       toast.success("Copied to clipboard");
     } catch {
       toast.error("Could not copy to clipboard");
+    }
+  }
+
+  async function handleSaveScope() {
+    if (!scopeTarget) return;
+    setSavingScope(true);
+    try {
+      await setApiKeyAgents(scopeTarget.id, { agent_ids: scopeIds });
+      toast.success("Scope updated");
+      setScopeTarget(null);
+      refresh();
+    } catch (err) {
+      if (err instanceof ApiError) {
+        toast.error("Failed to update scope", { description: err.message });
+      }
+    } finally {
+      setSavingScope(false);
     }
   }
 
@@ -237,6 +342,37 @@ export default function ApiKeysPage() {
                       }
                     />
                   </div>
+                  <div className="flex flex-col gap-2">
+                    <Label>Agents this key may call</Label>
+                    {/* Closed by default: a key with no scope reaches nothing.
+                        Before this existed, any valid key could call every
+                        agent — and read every domain that agent serves. */}
+                    <label className="flex items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        className="size-4 accent-primary"
+                        checked={createForm.allAgents}
+                        onChange={(e) =>
+                          setCreateForm((f) => ({ ...f, allAgents: e.target.checked }))
+                        }
+                      />
+                      All agents (including ones created later)
+                    </label>
+                    <AgentPicker
+                      agents={agents}
+                      selected={createForm.agentIds}
+                      disabled={createForm.allAgents}
+                      onToggle={(id) =>
+                        setCreateForm((f) => ({ ...f, agentIds: toggleId(f.agentIds, id) }))
+                      }
+                    />
+                    {!createForm.allAgents && createForm.agentIds.length === 0 ? (
+                      <p className="flex items-start gap-2 text-xs text-amber-600">
+                        <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
+                        With no agent selected this key cannot call anything yet.
+                      </p>
+                    ) : null}
+                  </div>
                   <DialogFooter>
                     <Button type="submit" disabled={creating}>
                       {creating ? <Loader2Icon className="animate-spin" /> : null}
@@ -257,6 +393,7 @@ export default function ApiKeysPage() {
               <TableHead>App name</TableHead>
               <TableHead>Key prefix</TableHead>
               <TableHead>Rate limit / min</TableHead>
+              <TableHead>Agents</TableHead>
               <TableHead>Status</TableHead>
               <TableHead>Created</TableHead>
               <TableHead className="text-right">Actions</TableHead>
@@ -265,13 +402,13 @@ export default function ApiKeysPage() {
           <TableBody>
             {loading ? (
               <TableRow>
-                <TableCell colSpan={6} className="py-8 text-center text-muted-foreground">
+                <TableCell colSpan={7} className="py-8 text-center text-muted-foreground">
                   Loading API keys...
                 </TableCell>
               </TableRow>
             ) : sortedKeys.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={6} className="py-14 text-center">
+                <TableCell colSpan={7} className="py-14 text-center">
                   <div className="flex flex-col items-center gap-2 text-muted-foreground">
                     <KeyRoundIcon className="size-6 opacity-50" />
                     <p className="text-sm">
@@ -300,6 +437,24 @@ export default function ApiKeysPage() {
                     <TableCell className="text-muted-foreground">
                       {apiKey.rate_limit_per_minute ?? "default"}
                     </TableCell>
+                    <TableCell className="text-muted-foreground">
+                      {apiKey.all_agents ? (
+                        // Nói thẳng ra, vì đây chính là quyền mà lỗ hổng cũ cho
+                        // mọi key một cách âm thầm.
+                        <Badge variant="outline" className="gap-1">
+                          <ShieldIcon className="size-3" />
+                          All agents
+                        </Badge>
+                      ) : apiKey.agent_ids.length === 0 ? (
+                        <span className="text-xs text-amber-600">No access</span>
+                      ) : (
+                        <span className="text-xs">
+                          {apiKey.agent_ids
+                            .map((id) => agentNameById.get(id) ?? id)
+                            .join(", ")}
+                        </span>
+                      )}
+                    </TableCell>
                     <TableCell>
                       <Badge variant={revoked ? "destructive" : "secondary"}>
                         {revoked ? "Revoked" : "Active"}
@@ -309,6 +464,17 @@ export default function ApiKeysPage() {
                       {new Date(apiKey.created_at).toLocaleDateString()}
                     </TableCell>
                     <TableCell className="text-right">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={revoked}
+                        onClick={() => {
+                          setScopeTarget(apiKey);
+                          setScopeIds(apiKey.agent_ids);
+                        }}
+                      >
+                        Scope
+                      </Button>
                       <Button
                         variant="ghost"
                         size="sm"
@@ -325,6 +491,51 @@ export default function ApiKeysPage() {
           </TableBody>
         </Table>
       </div>
+
+      <Dialog
+        open={!!scopeTarget}
+        onOpenChange={(open) => !open && setScopeTarget(null)}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Agent scope</DialogTitle>
+            <DialogDescription>
+              {scopeTarget
+                ? `Which agents "${scopeTarget.name}" may call. A key can only reach the agents listed here.`
+                : ""}
+            </DialogDescription>
+          </DialogHeader>
+
+          {scopeTarget?.all_agents ? (
+            /* Wildcard keys are the ones migrated from before the scope existed.
+               Listing agents here would look like it narrowed them, and it would
+               not: `all_agents` short-circuits the check. Say so instead. */
+            <p className="flex items-start gap-2 text-sm text-muted-foreground">
+              <ShieldIcon className="mt-0.5 size-4 shrink-0 text-amber-500" />
+              This key is marked <strong className="mx-1">all agents</strong>, so
+              a list has no effect. Revoke it and issue a scoped key to narrow it
+              down.
+            </p>
+          ) : (
+            <AgentPicker
+              agents={agents}
+              selected={scopeIds}
+              onToggle={(id) => setScopeIds((prev) => toggleId(prev, id))}
+            />
+          )}
+
+          <DialogFooter>
+            <Button
+              type="button"
+              disabled={savingScope || !!scopeTarget?.all_agents}
+              onClick={handleSaveScope}
+            >
+              {savingScope ? <Loader2Icon className="animate-spin" /> : null}
+              Save scope
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <AlertDialog
         open={!!revokeTarget}

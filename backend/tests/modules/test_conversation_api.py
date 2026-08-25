@@ -25,8 +25,12 @@ async def _create_agent(client, admin_auth_header, domain_id, *, name="Test Agen
     return resp.json()
 
 
-async def _create_api_key(client, admin_auth_header, *, name="Test App"):
-    resp = await client.post("/api/api-keys", json={"name": name}, headers=admin_auth_header)
+async def _create_api_key(client, admin_auth_header, *, name="Test App", agent_ids=None, all_agents=True):
+    """``all_agents=True`` mặc định để các test không nói về scope đọc y như cũ."""
+    payload: dict = {"name": name, "all_agents": all_agents}
+    if agent_ids is not None:
+        payload["agent_ids"] = agent_ids
+    resp = await client.post("/api/api-keys", json=payload, headers=admin_auth_header)
     assert resp.status_code == 201, resp.text
     return resp.json()
 
@@ -189,3 +193,38 @@ async def test_revoked_api_key_returns_401(client, admin_auth_header):
         headers={"X-API-Key": key["key"]},
     )
     assert resp.status_code == 401
+
+
+# ---- Agent scope (B9(c)) ----
+
+
+async def test_reading_another_agents_conversation_returns_404(client, admin_auth_header):
+    """Reading history is the quieter half of the same hole: with any valid key
+    accepted for any agent, a widget key could page through the HR agent's
+    conversations without ever sending a message."""
+    domain = await _create_domain(client, admin_auth_header)
+    mine = await _create_agent(client, admin_auth_header, domain["id"], name="Widget agent")
+    theirs = await _create_agent(client, admin_auth_header, domain["id"], name="HR agent")
+    key = await _create_api_key(
+        client, admin_auth_header, agent_ids=[mine["id"]], all_agents=False
+    )
+
+    resp = await client.get(
+        f"/api/conversations/{theirs['id']}/sess-1/messages",
+        headers={"X-API-Key": key["key"]},
+    )
+    assert resp.status_code == 404
+
+
+async def test_scoped_key_reads_its_own_agent(client, admin_auth_header):
+    domain = await _create_domain(client, admin_auth_header)
+    agent = await _create_agent(client, admin_auth_header, domain["id"])
+    key = await _create_api_key(
+        client, admin_auth_header, agent_ids=[agent["id"]], all_agents=False
+    )
+
+    resp = await client.get(
+        f"/api/conversations/{agent['id']}/sess-1/messages",
+        headers={"X-API-Key": key["key"]},
+    )
+    assert resp.status_code == 200, resp.text

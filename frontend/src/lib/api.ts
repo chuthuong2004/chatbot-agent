@@ -9,6 +9,7 @@ import type {
   CreateAgentInput,
   CreateApiKeyInput,
   CreateApiKeyResponse,
+  SetApiKeyAgentsInput,
   CreateDomainInput,
   CreateMcpServerInput,
   Document,
@@ -262,6 +263,17 @@ export function createApiKey(
 
 export function revokeApiKey(id: string): Promise<ApiKey> {
   return request<ApiKey>(`/api/api-keys/${id}/revoke`, { method: "POST" });
+}
+
+export function setApiKeyAgents(
+  id: string,
+  input: SetApiKeyAgentsInput
+): Promise<ApiKey> {
+  return request<ApiKey>(`/api/api-keys/${id}/agents`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
 }
 
 // ---- Analytics ----
