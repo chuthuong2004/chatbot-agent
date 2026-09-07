@@ -16,12 +16,55 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.apikey.models import ApiKey
 from app.modules.apikey.schemas import ApiKeyCreate
+from app.modules.domain.models import Domain
 
 KEY_PREFIX = "cba_"
 
 
 class ApiKeyNotFoundError(Exception):
     pass
+
+
+class ApiKeyValidationError(Exception):
+    pass
+
+
+def key_may_write_documents(api_key: ApiKey, domain_id: uuid.UUID) -> bool:
+    """The whole document-authorization rule, in one place.
+
+    Two conditions, both required — the capability (``documents_write``) and the
+    knowledge base it applies to (``domains``). Either one alone reaches
+    nothing, and so does a key that asked for neither: closed by default,
+    because an open default is what made the chat surface exploitable.
+
+    There is deliberately **no wildcard** here, unlike the agent scope's
+    ``all_agents``. Nothing needs one yet, and a wildcard is the exact shape of
+    the problem this scope exists to fix — an internal tool that genuinely wants
+    every corpus can list them, and then the list is something an operator can
+    read off the key.
+    """
+    if not api_key.documents_write:
+        return False
+    return any(domain.id == domain_id for domain in api_key.domains)
+
+
+async def _resolve_domains(session: AsyncSession, domain_ids: list[uuid.UUID]) -> list[Domain]:
+    """Load every requested domain, or refuse.
+
+    A missing id is an error, not a smaller scope: silently dropping it leaves
+    the caller believing a key has access it does not have, and that belief is
+    only discovered when a sync starts 404-ing in production.
+    """
+    if not domain_ids:
+        return []
+    result = await session.execute(select(Domain).where(Domain.id.in_(domain_ids)))
+    found = list(result.scalars().all())
+    missing = set(domain_ids) - {d.id for d in found}
+    if missing:
+        raise ApiKeyValidationError(
+            f"Unknown domain id(s): {', '.join(str(m) for m in sorted(missing, key=str))}"
+        )
+    return found
 
 
 def generate_raw_key() -> str:
@@ -33,12 +76,17 @@ def hash_key(raw_key: str) -> str:
 
 
 async def create_api_key(session: AsyncSession, data: ApiKeyCreate) -> tuple[ApiKey, str]:
+    # Resolved BEFORE the key exists, so a typo'd domain id creates no key at
+    # all rather than a key with a scope narrower than the caller asked for.
+    domains = await _resolve_domains(session, data.domain_ids)
     raw_key = generate_raw_key()
     api_key = ApiKey(
         name=data.name,
         key_hash=hash_key(raw_key),
         key_prefix=raw_key[: len(KEY_PREFIX) + 4],
         rate_limit_per_minute=data.rate_limit_per_minute,
+        documents_write=data.documents_write,
+        domains=domains,
     )
     session.add(api_key)
     await session.commit()
@@ -66,3 +114,25 @@ async def get_active_key_by_raw(session: AsyncSession, raw_key: str) -> ApiKey |
     stmt = select(ApiKey).where(ApiKey.key_hash == key_hash, ApiKey.revoked_at.is_(None))
     result = await session.execute(stmt)
     return result.scalars().first()
+
+
+async def set_api_key_domains(
+    session: AsyncSession, api_key_id: uuid.UUID, domain_ids: list[uuid.UUID]
+) -> ApiKey:
+    """Replace a key's document scope wholesale.
+
+    Replacement, not a merge — same contract as ``PUT
+    /api/domains/{id}/agents``. Merging would make removing a domain impossible
+    through this endpoint, and "revoke access to one corpus" is the operation an
+    operator reaches for first.
+
+    Resolution happens before the write, so a body with one bad id leaves the
+    existing scope untouched instead of half-applying.
+    """
+    api_key = await session.get(ApiKey, api_key_id)
+    if api_key is None:
+        raise ApiKeyNotFoundError(str(api_key_id))
+    api_key.domains = await _resolve_domains(session, domain_ids)
+    await session.commit()
+    await session.refresh(api_key)
+    return api_key

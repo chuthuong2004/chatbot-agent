@@ -155,6 +155,15 @@ export interface ApiKey {
   name: string;
   key_prefix: string;
   rate_limit_per_minute?: number | null;
+  /**
+   * Document-management scope. Two independent things, and a key needs BOTH to
+   * reach a document: the capability, and the knowledge bases it applies to.
+   *
+   * Shown in the table on purpose — a permission that only exists at creation
+   * time is one nobody can audit or revoke.
+   */
+  documents_write: boolean;
+  domain_ids: string[];
   created_at: string;
   revoked_at?: string | null;
 }
@@ -162,6 +171,12 @@ export interface ApiKey {
 export interface CreateApiKeyInput {
   name: string;
   rate_limit_per_minute?: number;
+  documents_write?: boolean;
+  domain_ids?: string[];
+}
+
+export interface SetApiKeyDomainsInput {
+  domain_ids: string[];
 }
 
 export interface CreateApiKeyResponse {

@@ -2,7 +2,14 @@
 
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { toast } from "sonner";
-import { AlertTriangleIcon, CopyIcon, KeyRoundIcon, Loader2Icon, Plus } from "lucide-react";
+import {
+  AlertTriangleIcon,
+  CheckIcon,
+  CopyIcon,
+  KeyRoundIcon,
+  Loader2Icon,
+  Plus,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -34,19 +41,45 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { ApiError, createApiKey, listApiKeys, revokeApiKey } from "@/lib/api";
-import type { ApiKey } from "@/lib/types";
+import {
+  ApiError,
+  createApiKey,
+  listApiKeys,
+  listDomains,
+  revokeApiKey,
+  setApiKeyDomains,
+} from "@/lib/api";
+import type { ApiKey, Domain } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 interface CreateFormState {
   name: string;
   rateLimitPerMinute: string;
+  documentsWrite: boolean;
+  domainIds: string[];
 }
 
-const EMPTY_FORM: CreateFormState = { name: "", rateLimitPerMinute: "" };
+const EMPTY_FORM: CreateFormState = {
+  name: "",
+  rateLimitPerMinute: "",
+  // Both empty by default, and that is the whole point: a key created without
+  // asking for document access does not get it.
+  documentsWrite: false,
+  domainIds: [],
+};
+
+function toggleId(ids: string[], id: string): string[] {
+  return ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id];
+}
 
 export default function ApiKeysPage() {
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([]);
+  const [domains, setDomains] = useState<Domain[]>([]);
   const [loading, setLoading] = useState(true);
+
+  const [scopeTarget, setScopeTarget] = useState<ApiKey | null>(null);
+  const [scopeDomainIds, setScopeDomainIds] = useState<string[]>([]);
+  const [savingScope, setSavingScope] = useState(false);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createForm, setCreateForm] = useState<CreateFormState>(EMPTY_FORM);
@@ -58,15 +91,53 @@ export default function ApiKeysPage() {
 
   async function refresh() {
     setLoading(true);
+    // `allSettled`: the domain list is only needed to *name* a scope, so a
+    // failure there must not blank the key table — same shape as agents/page.
+    const [keysResult, domainsResult] = await Promise.allSettled([
+      listApiKeys(),
+      listDomains(),
+    ]);
+    if (keysResult.status === "fulfilled") setApiKeys(keysResult.value);
+    if (domainsResult.status === "fulfilled") setDomains(domainsResult.value);
+
+    for (const [label, result] of [
+      ["API keys", keysResult],
+      ["domains", domainsResult],
+    ] as const) {
+      if (result.status === "rejected") {
+        const err = result.reason;
+        if (err instanceof ApiError && err.status !== 401) {
+          toast.error(`Failed to load ${label}`, { description: err.message });
+        }
+      }
+    }
+    setLoading(false);
+  }
+
+  const domainNameById = useMemo(
+    () => new Map(domains.map((d) => [d.id, d.name])),
+    [domains]
+  );
+
+  function openScopeDialog(apiKey: ApiKey) {
+    setScopeTarget(apiKey);
+    setScopeDomainIds(apiKey.domain_ids);
+  }
+
+  async function handleSaveScope() {
+    if (!scopeTarget) return;
+    setSavingScope(true);
     try {
-      const data = await listApiKeys();
-      setApiKeys(data);
+      await setApiKeyDomains(scopeTarget.id, { domain_ids: scopeDomainIds });
+      toast.success("Document scope updated");
+      setScopeTarget(null);
+      refresh();
     } catch (err) {
-      if (err instanceof ApiError && err.status !== 401) {
-        toast.error("Failed to load API keys", { description: err.message });
+      if (err instanceof ApiError) {
+        toast.error("Failed to update scope", { description: err.message });
       }
     } finally {
-      setLoading(false);
+      setSavingScope(false);
     }
   }
 
@@ -114,6 +185,10 @@ export default function ApiKeysPage() {
       const response = await createApiKey({
         name: createForm.name.trim(),
         rate_limit_per_minute: rateLimit ? Number(rateLimit) : undefined,
+        documents_write: createForm.documentsWrite,
+        // Sent even when the capability is off, so the server is the one place
+        // that decides what an incomplete scope means.
+        domain_ids: createForm.domainIds,
       });
       setCreatedKey(response.key);
       toast.success("API key created");
@@ -237,6 +312,82 @@ export default function ApiKeysPage() {
                       }
                     />
                   </div>
+                  <div className="flex flex-col gap-2 rounded-lg border p-3">
+                    <button
+                      type="button"
+                      aria-pressed={createForm.documentsWrite}
+                      onClick={() =>
+                        setCreateForm((f) => ({
+                          ...f,
+                          documentsWrite: !f.documentsWrite,
+                        }))
+                      }
+                      className="flex items-center gap-2 text-left text-sm font-medium"
+                    >
+                      <span
+                        className={cn(
+                          "flex size-4 shrink-0 items-center justify-center rounded border transition-colors",
+                          createForm.documentsWrite
+                            ? "border-primary bg-primary text-primary-foreground"
+                            : "border-input bg-transparent"
+                        )}
+                      >
+                        {createForm.documentsWrite ? (
+                          <CheckIcon className="size-3" />
+                        ) : null}
+                      </span>
+                      Manage documents
+                    </button>
+                    <p className="text-xs text-muted-foreground">
+                      Lets this key upload, list and delete documents — instead of
+                      handing the integration the admin credential, which can also
+                      delete domains and read analytics.
+                    </p>
+                    {createForm.documentsWrite ? (
+                      <>
+                        <Label className="pt-1 text-xs">In which knowledge bases</Label>
+                        {domains.length === 0 ? (
+                          <p className="text-xs text-muted-foreground">
+                            No domains yet — create one first, or this key reaches
+                            nothing.
+                          </p>
+                        ) : (
+                          <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+                            {domains.map((domain) => {
+                              const selected = createForm.domainIds.includes(domain.id);
+                              return (
+                                <button
+                                  key={domain.id}
+                                  type="button"
+                                  aria-pressed={selected}
+                                  onClick={() =>
+                                    setCreateForm((f) => ({
+                                      ...f,
+                                      domainIds: toggleId(f.domainIds, domain.id),
+                                    }))
+                                  }
+                                  className={cn(
+                                    "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
+                                    selected
+                                      ? "border-primary bg-primary text-primary-foreground"
+                                      : "border-input bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground"
+                                  )}
+                                >
+                                  {selected ? <CheckIcon className="size-3" /> : null}
+                                  {domain.name}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                        {createForm.domainIds.length === 0 ? (
+                          <p className="text-xs text-amber-600 dark:text-amber-500">
+                            Pick at least one — the capability alone reaches nothing.
+                          </p>
+                        ) : null}
+                      </>
+                    ) : null}
+                  </div>
                   <DialogFooter>
                     <Button type="submit" disabled={creating}>
                       {creating ? <Loader2Icon className="animate-spin" /> : null}
@@ -257,6 +408,7 @@ export default function ApiKeysPage() {
               <TableHead>App name</TableHead>
               <TableHead>Key prefix</TableHead>
               <TableHead>Rate limit / min</TableHead>
+              <TableHead>Documents</TableHead>
               <TableHead>Status</TableHead>
               <TableHead>Created</TableHead>
               <TableHead className="text-right">Actions</TableHead>
@@ -265,13 +417,13 @@ export default function ApiKeysPage() {
           <TableBody>
             {loading ? (
               <TableRow>
-                <TableCell colSpan={6} className="py-8 text-center text-muted-foreground">
+                <TableCell colSpan={7} className="py-8 text-center text-muted-foreground">
                   Loading API keys...
                 </TableCell>
               </TableRow>
             ) : sortedKeys.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={6} className="py-14 text-center">
+                <TableCell colSpan={7} className="py-14 text-center">
                   <div className="flex flex-col items-center gap-2 text-muted-foreground">
                     <KeyRoundIcon className="size-6 opacity-50" />
                     <p className="text-sm">
@@ -301,6 +453,27 @@ export default function ApiKeysPage() {
                       {apiKey.rate_limit_per_minute ?? "default"}
                     </TableCell>
                     <TableCell>
+                      {/*
+                        Both halves are shown, because either one alone means the
+                        key reaches nothing — "Manage documents" with an empty
+                        domain list is a permission that does not work, and an
+                        operator has to be able to see that from here.
+                      */}
+                      {!apiKey.documents_write ? (
+                        <span className="text-xs text-muted-foreground">—</span>
+                      ) : apiKey.domain_ids.length === 0 ? (
+                        <Badge variant="outline" className="text-amber-600 dark:text-amber-500">
+                          no domains
+                        </Badge>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">
+                          {apiKey.domain_ids
+                            .map((id) => domainNameById.get(id) ?? id)
+                            .join(", ")}
+                        </span>
+                      )}
+                    </TableCell>
+                    <TableCell>
                       <Badge variant={revoked ? "destructive" : "secondary"}>
                         {revoked ? "Revoked" : "Active"}
                       </Badge>
@@ -309,6 +482,14 @@ export default function ApiKeysPage() {
                       {new Date(apiKey.created_at).toLocaleDateString()}
                     </TableCell>
                     <TableCell className="text-right">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={revoked}
+                        onClick={() => openScopeDialog(apiKey)}
+                      >
+                        Scope
+                      </Button>
                       <Button
                         variant="ghost"
                         size="sm"
@@ -351,6 +532,77 @@ export default function ApiKeysPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {/*
+        Editing the scope, not just setting it at creation. Without this, taking
+        one knowledge base away from a key means revoking it and reissuing —
+        which means touching the integration's config for a permission change.
+      */}
+      <Dialog
+        open={!!scopeTarget}
+        onOpenChange={(open) => {
+          if (!open) setScopeTarget(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Document scope</DialogTitle>
+            <DialogDescription>
+              Which knowledge bases &quot;{scopeTarget?.name}&quot; may upload to,
+              list and delete from.
+            </DialogDescription>
+          </DialogHeader>
+
+          {!scopeTarget?.documents_write ? (
+            <p className="text-sm text-muted-foreground">
+              This key cannot manage documents at all, so a domain list would
+              have no effect. The capability is set when the key is created —
+              create a new key to grant it.
+            </p>
+          ) : domains.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No domains yet.</p>
+          ) : (
+            <div className="flex max-h-56 flex-wrap gap-1.5 overflow-y-auto">
+              {domains.map((domain) => {
+                const selected = scopeDomainIds.includes(domain.id);
+                return (
+                  <button
+                    key={domain.id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => setScopeDomainIds((ids) => toggleId(ids, domain.id))}
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
+                      selected
+                        ? "border-primary bg-primary text-primary-foreground"
+                        : "border-input bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground"
+                    )}
+                  >
+                    {selected ? <CheckIcon className="size-3" /> : null}
+                    {domain.name}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {scopeTarget?.documents_write && scopeDomainIds.length === 0 ? (
+            <p className="text-xs text-amber-600 dark:text-amber-500">
+              Saving with none selected removes this key&apos;s document access.
+            </p>
+          ) : null}
+
+          <DialogFooter>
+            <Button
+              onClick={handleSaveScope}
+              disabled={savingScope || !scopeTarget?.documents_write}
+            >
+              {savingScope ? <Loader2Icon className="animate-spin" /> : null}
+              Save scope
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

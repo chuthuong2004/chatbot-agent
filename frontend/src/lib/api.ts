@@ -8,6 +8,7 @@ import type {
   Citation,
   CreateAgentInput,
   CreateApiKeyInput,
+  SetApiKeyDomainsInput,
   CreateApiKeyResponse,
   CreateDomainInput,
   CreateMcpServerInput,
@@ -269,6 +270,24 @@ export function createApiKey(
 
 export function revokeApiKey(id: string): Promise<ApiKey> {
   return request<ApiKey>(`/api/api-keys/${id}/revoke`, { method: "POST" });
+}
+
+/**
+ * Replace which knowledge bases a key may manage documents in.
+ *
+ * Replacement, not a merge — mirrors `PUT /api/domains/{id}/agents`. Sending
+ * `[]` removes the key's document reach entirely, which is the operation to
+ * reach for when a key should keep chatting but stop touching the corpus.
+ */
+export function setApiKeyDomains(
+  id: string,
+  input: SetApiKeyDomainsInput
+): Promise<ApiKey> {
+  return request<ApiKey>(`/api/api-keys/${id}/domains`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
 }
 
 // ---- Analytics ----
