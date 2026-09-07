@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.apikey.models import ApiKey
 from app.modules.apikey.schemas import ApiKeyCreate
+from app.modules.agent.models import Agent
 from app.modules.domain.models import Domain
 
 KEY_PREFIX = "cba_"
@@ -27,6 +28,25 @@ class ApiKeyNotFoundError(Exception):
 
 class ApiKeyValidationError(Exception):
     pass
+
+
+def key_may_use_agent(api_key: ApiKey, agent_id: uuid.UUID) -> bool:
+    """The whole chat-authorization rule, in one place.
+
+    ``all_agents`` is the deliberate wildcard; otherwise the agent must be in
+    the key's list. A key with neither reaches nothing — closed by default,
+    because the open default was the vulnerability.
+
+    Note the asymmetry with ``key_may_write_documents``: there the capability
+    and the target list are two separate fields, both required. Here the
+    wildcard *replaces* the list. That is not inconsistency — a chat key's
+    reach is "which agents", one dimension, and `all_agents` says "all of that
+    dimension". Documents needed two because "may write" and "where" are
+    genuinely independent questions.
+    """
+    if api_key.all_agents:
+        return True
+    return any(agent.id == agent_id for agent in api_key.agents)
 
 
 def key_may_write_documents(api_key: ApiKey, domain_id: uuid.UUID) -> bool:
@@ -46,6 +66,21 @@ def key_may_write_documents(api_key: ApiKey, domain_id: uuid.UUID) -> bool:
     if not api_key.documents_write:
         return False
     return any(domain.id == domain_id for domain in api_key.domains)
+
+
+async def _resolve_agents(session: AsyncSession, agent_ids: list[uuid.UUID]) -> list[Agent]:
+    """Load every requested agent, or refuse — same contract as
+    ``_resolve_domains``. An unknown id is an error, not a smaller scope."""
+    if not agent_ids:
+        return []
+    result = await session.execute(select(Agent).where(Agent.id.in_(agent_ids)))
+    found = list(result.scalars().all())
+    missing = set(agent_ids) - {a.id for a in found}
+    if missing:
+        raise ApiKeyValidationError(
+            f"Unknown agent id(s): {', '.join(str(m) for m in sorted(missing, key=str))}"
+        )
+    return found
 
 
 async def _resolve_domains(session: AsyncSession, domain_ids: list[uuid.UUID]) -> list[Domain]:
@@ -76,8 +111,9 @@ def hash_key(raw_key: str) -> str:
 
 
 async def create_api_key(session: AsyncSession, data: ApiKeyCreate) -> tuple[ApiKey, str]:
-    # Resolved BEFORE the key exists, so a typo'd domain id creates no key at
-    # all rather than a key with a scope narrower than the caller asked for.
+    # Resolved BEFORE the key exists, so a typo'd id creates no key at all
+    # rather than a key with a scope narrower than the caller asked for.
+    agents = await _resolve_agents(session, data.agent_ids)
     domains = await _resolve_domains(session, data.domain_ids)
     raw_key = generate_raw_key()
     api_key = ApiKey(
@@ -85,6 +121,8 @@ async def create_api_key(session: AsyncSession, data: ApiKeyCreate) -> tuple[Api
         key_hash=hash_key(raw_key),
         key_prefix=raw_key[: len(KEY_PREFIX) + 4],
         rate_limit_per_minute=data.rate_limit_per_minute,
+        all_agents=data.all_agents,
+        agents=agents,
         documents_write=data.documents_write,
         domains=domains,
     )
@@ -133,6 +171,27 @@ async def set_api_key_domains(
     if api_key is None:
         raise ApiKeyNotFoundError(str(api_key_id))
     api_key.domains = await _resolve_domains(session, domain_ids)
+    await session.commit()
+    await session.refresh(api_key)
+    return api_key
+
+
+async def set_api_key_agents(
+    session: AsyncSession, api_key_id: uuid.UUID, agent_ids: list[uuid.UUID]
+) -> ApiKey:
+    """Replace which agents a key may talk to.
+
+    Wholesale replacement, mirroring ``set_api_key_domains`` and ``PUT
+    /api/domains/{id}/agents``. Does **not** touch ``all_agents``: a wildcard
+    key keeps its wildcard, so setting a list on one does not silently narrow
+    it. Clearing the wildcard is a different operation and does not exist yet —
+    revoke and reissue, which is also the honest thing to make an operator do
+    for a key that was given blanket reach.
+    """
+    api_key = await session.get(ApiKey, api_key_id)
+    if api_key is None:
+        raise ApiKeyNotFoundError(str(api_key_id))
+    api_key.agents = await _resolve_agents(session, agent_ids)
     await session.commit()
     await session.refresh(api_key)
     return api_key

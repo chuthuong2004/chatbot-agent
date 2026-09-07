@@ -156,11 +156,20 @@ export interface ApiKey {
   key_prefix: string;
   rate_limit_per_minute?: number | null;
   /**
+   * Chat scope: which agents this key may talk to and read history from.
+   * `all_agents` is the wildcard; without it, only `agent_ids` are reachable,
+   * and neither set means the key cannot chat at all.
+   */
+  all_agents: boolean;
+  agent_ids: string[];
+  /**
    * Document-management scope. Two independent things, and a key needs BOTH to
    * reach a document: the capability, and the knowledge bases it applies to.
    *
-   * Shown in the table on purpose — a permission that only exists at creation
-   * time is one nobody can audit or revoke.
+   * Independent of the chat scope above — neither implies the other.
+   *
+   * Both are shown in the table on purpose: a permission that only exists at
+   * creation time is one nobody can audit or revoke.
    */
   documents_write: boolean;
   domain_ids: string[];
@@ -171,8 +180,14 @@ export interface ApiKey {
 export interface CreateApiKeyInput {
   name: string;
   rate_limit_per_minute?: number;
+  all_agents?: boolean;
+  agent_ids?: string[];
   documents_write?: boolean;
   domain_ids?: string[];
+}
+
+export interface SetApiKeyAgentsInput {
+  agent_ids: string[];
 }
 
 export interface SetApiKeyDomainsInput {

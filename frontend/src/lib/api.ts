@@ -8,6 +8,7 @@ import type {
   Citation,
   CreateAgentInput,
   CreateApiKeyInput,
+  SetApiKeyAgentsInput,
   SetApiKeyDomainsInput,
   CreateApiKeyResponse,
   CreateDomainInput,
@@ -270,6 +271,24 @@ export function createApiKey(
 
 export function revokeApiKey(id: string): Promise<ApiKey> {
   return request<ApiKey>(`/api/api-keys/${id}/revoke`, { method: "POST" });
+}
+
+/**
+ * Replace which agents a key may chat with.
+ *
+ * Does not touch `all_agents` — a wildcard key keeps its wildcard, so setting a
+ * list here cannot silently narrow one. Removing blanket reach is
+ * revoke-and-reissue, deliberately.
+ */
+export function setApiKeyAgents(
+  id: string,
+  input: SetApiKeyAgentsInput
+): Promise<ApiKey> {
+  return request<ApiKey>(`/api/api-keys/${id}/agents`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
 }
 
 /**

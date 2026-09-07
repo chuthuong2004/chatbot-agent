@@ -31,7 +31,12 @@ async def _create_agent(client, admin_auth_header, domain_id, *, name="Test Agen
 
 
 async def _create_api_key(client, admin_auth_header, *, name="Test App", rate_limit_per_minute=None):
-    payload: dict = {"name": name}
+    # `all_agents`: these helpers build "an ordinary integration key" for tests
+    # about webhook/SSE mechanics and rate limiting, not about scoping — same
+    # reasoning as the shared `api_key_header` fixture, and the same shape a
+    # pre-existing key has after the agent-scope migration grandfathered it.
+    # Scope itself is tested in `test_api_key_agent_scope.py`.
+    payload: dict = {"name": name, "all_agents": True}
     if rate_limit_per_minute is not None:
         payload["rate_limit_per_minute"] = rate_limit_per_minute
     resp = await client.post("/api/api-keys", json=payload, headers=admin_auth_header)

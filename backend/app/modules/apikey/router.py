@@ -14,6 +14,7 @@ from app.modules.apikey.schemas import (
     ApiKeyCreate,
     ApiKeyCreateResponse,
     ApiKeyRead,
+    SetAgentIds,
     SetDomainIds,
 )
 
@@ -67,6 +68,29 @@ async def set_api_key_domains(
     """
     try:
         api_key = await service.set_api_key_domains(session, api_key_id, data.domain_ids)
+    except service.ApiKeyNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="API key not found") from exc
+    except service.ApiKeyValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    return ApiKeyRead.from_api_key(api_key)
+
+
+@router.put("/{api_key_id}/agents", response_model=ApiKeyRead)
+async def set_api_key_agents(
+    api_key_id: uuid.UUID, data: SetAgentIds, session: AsyncSession = Depends(get_session)
+) -> ApiKeyRead:
+    """Which agents this key may chat with and read history from.
+
+    Mirrors ``PUT /api/domains/{id}/agents``: full replacement, 422 for an id
+    the body names but the database does not have.
+
+    Admin-only, like every route on this router — a key must not be able to
+    widen its own reach.
+    """
+    try:
+        api_key = await service.set_api_key_agents(session, api_key_id, data.agent_ids)
     except service.ApiKeyNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="API key not found") from exc
     except service.ApiKeyValidationError as exc:

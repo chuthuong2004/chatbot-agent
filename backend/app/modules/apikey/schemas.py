@@ -11,11 +11,23 @@ from pydantic import BaseModel, ConfigDict, Field
 class ApiKeyCreate(BaseModel):
     name: str
     rate_limit_per_minute: int | None = None
+    # Chat scope. `all_agents` is the wildcard an internal ops tool asks for by
+    # name; without it, only the listed agents are reachable. Neither set means
+    # this key cannot chat at all.
+    all_agents: bool = False
+    agent_ids: list[uuid.UUID] = Field(default_factory=list)
     # Both default to "nothing": a key created without asking for document
     # access does not get it. See `models.ApiKey` for why the capability and the
     # domain list are two separate things.
     documents_write: bool = False
     domain_ids: list[uuid.UUID] = Field(default_factory=list)
+
+
+class SetAgentIds(BaseModel):
+    """Body of ``PUT /api/api-keys/{id}/agents``. Full replacement, and it does
+    not touch ``all_agents`` — narrowing a wildcard key is revoke-and-reissue."""
+
+    agent_ids: list[uuid.UUID] = Field(default_factory=list)
 
 
 class SetDomainIds(BaseModel):
@@ -32,6 +44,8 @@ class ApiKeyRead(BaseModel):
     name: str
     key_prefix: str
     rate_limit_per_minute: int | None = None
+    all_agents: bool = False
+    agent_ids: list[uuid.UUID] = Field(default_factory=list)
     documents_write: bool = False
     domain_ids: list[uuid.UUID] = Field(default_factory=list)
     created_at: datetime
@@ -39,7 +53,7 @@ class ApiKeyRead(BaseModel):
 
     @classmethod
     def from_api_key(cls, api_key) -> "ApiKeyRead":
-        """Flatten the ``domains`` relationship to ids.
+        """Flatten the ``agents``/``domains`` relationships to ids.
 
         A hand-written constructor rather than ``model_validate``, because the
         scope has to be **visible on read**: a key's reach is the thing an
@@ -51,6 +65,8 @@ class ApiKeyRead(BaseModel):
             name=api_key.name,
             key_prefix=api_key.key_prefix,
             rate_limit_per_minute=api_key.rate_limit_per_minute,
+            all_agents=api_key.all_agents,
+            agent_ids=[a.id for a in api_key.agents],
             documents_write=api_key.documents_write,
             domain_ids=[d.id for d in api_key.domains],
             created_at=api_key.created_at,

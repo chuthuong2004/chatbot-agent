@@ -133,10 +133,23 @@ def admin_auth_header() -> dict[str, str]:
 @pytest_asyncio.fixture
 async def api_key_header(client: AsyncClient, admin_auth_header: dict[str, str]) -> dict[str, str]:
     """Creates a fresh active API key through the admin API and returns the
-    ``X-API-Key`` header ready to attach to a webhook/job request."""
+    ``X-API-Key`` header ready to attach to a webhook/job request.
+
+    ``all_agents=True`` on purpose. This fixture stands for "an ordinary
+    integration key", and after the agent-scope migration that is what an
+    already-existing key looks like: they were grandfathered to the wildcard,
+    because they already had that reach and the migration only wrote it down.
+    Keeping the wildcard here also keeps the tests that use it about what they
+    were about — webhook mechanics, rate limiting, history threading — instead
+    of silently becoming scope tests.
+
+    ⚠️ So a test written on this fixture proves **nothing** about scoping. That
+    lives in ``test_api_key_agent_scope.py``, which builds its own keys; use
+    that file (or an explicit narrow key) when the scope is the subject.
+    """
     resp = await client.post(
         "/api/api-keys",
-        json={"name": "Test App"},
+        json={"name": "Test App", "all_agents": True},
         headers=admin_auth_header,
     )
     assert resp.status_code == 201, resp.text

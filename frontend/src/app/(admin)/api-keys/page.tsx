@@ -44,17 +44,21 @@ import {
 import {
   ApiError,
   createApiKey,
+  listAgents,
   listApiKeys,
   listDomains,
   revokeApiKey,
+  setApiKeyAgents,
   setApiKeyDomains,
 } from "@/lib/api";
-import type { ApiKey, Domain } from "@/lib/types";
+import type { Agent, ApiKey, Domain } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 interface CreateFormState {
   name: string;
   rateLimitPerMinute: string;
+  allAgents: boolean;
+  agentIds: string[];
   documentsWrite: boolean;
   domainIds: string[];
 }
@@ -62,8 +66,11 @@ interface CreateFormState {
 const EMPTY_FORM: CreateFormState = {
   name: "",
   rateLimitPerMinute: "",
-  // Both empty by default, and that is the whole point: a key created without
-  // asking for document access does not get it.
+  // Everything empty by default, and that is the whole point: a key created
+  // without asking for a scope reaches nothing — not everything, which is what
+  // "no scope recorded" used to mean.
+  allAgents: false,
+  agentIds: [],
   documentsWrite: false,
   domainIds: [],
 };
@@ -75,9 +82,11 @@ function toggleId(ids: string[], id: string): string[] {
 export default function ApiKeysPage() {
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([]);
   const [domains, setDomains] = useState<Domain[]>([]);
+  const [agents, setAgents] = useState<Agent[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [scopeTarget, setScopeTarget] = useState<ApiKey | null>(null);
+  const [scopeAgentIds, setScopeAgentIds] = useState<string[]>([]);
   const [scopeDomainIds, setScopeDomainIds] = useState<string[]>([]);
   const [savingScope, setSavingScope] = useState(false);
 
@@ -93,16 +102,19 @@ export default function ApiKeysPage() {
     setLoading(true);
     // `allSettled`: the domain list is only needed to *name* a scope, so a
     // failure there must not blank the key table — same shape as agents/page.
-    const [keysResult, domainsResult] = await Promise.allSettled([
+    const [keysResult, domainsResult, agentsResult] = await Promise.allSettled([
       listApiKeys(),
       listDomains(),
+      listAgents(),
     ]);
     if (keysResult.status === "fulfilled") setApiKeys(keysResult.value);
     if (domainsResult.status === "fulfilled") setDomains(domainsResult.value);
+    if (agentsResult.status === "fulfilled") setAgents(agentsResult.value);
 
     for (const [label, result] of [
       ["API keys", keysResult],
       ["domains", domainsResult],
+      ["agents", agentsResult],
     ] as const) {
       if (result.status === "rejected") {
         const err = result.reason;
@@ -118,9 +130,14 @@ export default function ApiKeysPage() {
     () => new Map(domains.map((d) => [d.id, d.name])),
     [domains]
   );
+  const agentNameById = useMemo(
+    () => new Map(agents.map((a) => [a.id, a.name])),
+    [agents]
+  );
 
   function openScopeDialog(apiKey: ApiKey) {
     setScopeTarget(apiKey);
+    setScopeAgentIds(apiKey.agent_ids);
     setScopeDomainIds(apiKey.domain_ids);
   }
 
@@ -128,8 +145,16 @@ export default function ApiKeysPage() {
     if (!scopeTarget) return;
     setSavingScope(true);
     try {
-      await setApiKeyDomains(scopeTarget.id, { domain_ids: scopeDomainIds });
-      toast.success("Document scope updated");
+      // Sequential, not Promise.all: two separate writes, and if the second
+      // fails the operator needs to know the first already landed rather than
+      // guessing which half applied.
+      if (!scopeTarget.all_agents) {
+        await setApiKeyAgents(scopeTarget.id, { agent_ids: scopeAgentIds });
+      }
+      if (scopeTarget.documents_write) {
+        await setApiKeyDomains(scopeTarget.id, { domain_ids: scopeDomainIds });
+      }
+      toast.success("Scope updated");
       setScopeTarget(null);
       refresh();
     } catch (err) {
@@ -185,6 +210,8 @@ export default function ApiKeysPage() {
       const response = await createApiKey({
         name: createForm.name.trim(),
         rate_limit_per_minute: rateLimit ? Number(rateLimit) : undefined,
+        all_agents: createForm.allAgents,
+        agent_ids: createForm.allAgents ? [] : createForm.agentIds,
         documents_write: createForm.documentsWrite,
         // Sent even when the capability is off, so the server is the one place
         // that decides what an incomplete scope means.
@@ -313,6 +340,71 @@ export default function ApiKeysPage() {
                     />
                   </div>
                   <div className="flex flex-col gap-2 rounded-lg border p-3">
+                    <Label className="text-sm font-medium">Chat with agents</Label>
+                    <p className="text-xs text-muted-foreground">
+                      Which agents this key may message and read history from. A
+                      key with none of these cannot chat at all.
+                    </p>
+                    <button
+                      type="button"
+                      aria-pressed={createForm.allAgents}
+                      onClick={() =>
+                        setCreateForm((f) => ({ ...f, allAgents: !f.allAgents }))
+                      }
+                      className="flex items-center gap-2 pt-1 text-left text-sm"
+                    >
+                      <span
+                        className={cn(
+                          "flex size-4 shrink-0 items-center justify-center rounded border transition-colors",
+                          createForm.allAgents
+                            ? "border-primary bg-primary text-primary-foreground"
+                            : "border-input bg-transparent"
+                        )}
+                      >
+                        {createForm.allAgents ? <CheckIcon className="size-3" /> : null}
+                      </span>
+                      Every agent, including ones created later
+                    </button>
+                    {createForm.allAgents ? (
+                      <p className="text-xs text-amber-600 dark:text-amber-500">
+                        Blanket reach. Prefer naming the agents unless this is an
+                        internal ops tool.
+                      </p>
+                    ) : agents.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">
+                        No agents yet — create one first, or this key cannot chat.
+                      </p>
+                    ) : (
+                      <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+                        {agents.map((agent) => {
+                          const selected = createForm.agentIds.includes(agent.id);
+                          return (
+                            <button
+                              key={agent.id}
+                              type="button"
+                              aria-pressed={selected}
+                              onClick={() =>
+                                setCreateForm((f) => ({
+                                  ...f,
+                                  agentIds: toggleId(f.agentIds, agent.id),
+                                }))
+                              }
+                              className={cn(
+                                "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
+                                selected
+                                  ? "border-primary bg-primary text-primary-foreground"
+                                  : "border-input bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground"
+                              )}
+                            >
+                              {selected ? <CheckIcon className="size-3" /> : null}
+                              {agent.name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex flex-col gap-2 rounded-lg border p-3">
                     <button
                       type="button"
                       aria-pressed={createForm.documentsWrite}
@@ -408,6 +500,7 @@ export default function ApiKeysPage() {
               <TableHead>App name</TableHead>
               <TableHead>Key prefix</TableHead>
               <TableHead>Rate limit / min</TableHead>
+              <TableHead>Chat</TableHead>
               <TableHead>Documents</TableHead>
               <TableHead>Status</TableHead>
               <TableHead>Created</TableHead>
@@ -417,13 +510,13 @@ export default function ApiKeysPage() {
           <TableBody>
             {loading ? (
               <TableRow>
-                <TableCell colSpan={7} className="py-8 text-center text-muted-foreground">
+                <TableCell colSpan={8} className="py-8 text-center text-muted-foreground">
                   Loading API keys...
                 </TableCell>
               </TableRow>
             ) : sortedKeys.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={7} className="py-14 text-center">
+                <TableCell colSpan={8} className="py-14 text-center">
                   <div className="flex flex-col items-center gap-2 text-muted-foreground">
                     <KeyRoundIcon className="size-6 opacity-50" />
                     <p className="text-sm">
@@ -451,6 +544,25 @@ export default function ApiKeysPage() {
                     </TableCell>
                     <TableCell className="text-muted-foreground">
                       {apiKey.rate_limit_per_minute ?? "default"}
+                    </TableCell>
+                    <TableCell>
+                      {/*
+                        The chat scope, shown next to the document scope so the
+                        two are visibly separate — neither implies the other.
+                      */}
+                      {apiKey.all_agents ? (
+                        <Badge variant="outline" className="text-amber-600 dark:text-amber-500">
+                          all agents
+                        </Badge>
+                      ) : apiKey.agent_ids.length === 0 ? (
+                        <span className="text-xs text-muted-foreground">—</span>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">
+                          {apiKey.agent_ids
+                            .map((id) => agentNameById.get(id) ?? id)
+                            .join(", ")}
+                        </span>
+                      )}
                     </TableCell>
                     <TableCell>
                       {/*
@@ -546,13 +658,51 @@ export default function ApiKeysPage() {
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Document scope</DialogTitle>
+            <DialogTitle>Scope</DialogTitle>
             <DialogDescription>
-              Which knowledge bases &quot;{scopeTarget?.name}&quot; may upload to,
-              list and delete from.
+              What &quot;{scopeTarget?.name}&quot; may reach. The two scopes below
+              are independent — neither implies the other.
             </DialogDescription>
           </DialogHeader>
 
+          <div className="flex flex-col gap-2">
+            <Label className="text-xs">Chat with agents</Label>
+            {scopeTarget?.all_agents ? (
+              <p className="text-sm text-muted-foreground">
+                This key has blanket reach over every agent. Narrowing it is
+                revoke-and-reissue on purpose — an operator should not be able to
+                quietly turn a wildcard into a list and believe the old reach is
+                gone from the audit trail.
+              </p>
+            ) : agents.length === 0 ? (
+              <p className="text-sm text-muted-foreground">No agents yet.</p>
+            ) : (
+              <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+                {agents.map((agent) => {
+                  const selected = scopeAgentIds.includes(agent.id);
+                  return (
+                    <button
+                      key={agent.id}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => setScopeAgentIds((ids) => toggleId(ids, agent.id))}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
+                        selected
+                          ? "border-primary bg-primary text-primary-foreground"
+                          : "border-input bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground"
+                      )}
+                    >
+                      {selected ? <CheckIcon className="size-3" /> : null}
+                      {agent.name}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <Label className="pt-2 text-xs">Manage documents in</Label>
           {!scopeTarget?.documents_write ? (
             <p className="text-sm text-muted-foreground">
               This key cannot manage documents at all, so a domain list would
@@ -595,7 +745,13 @@ export default function ApiKeysPage() {
           <DialogFooter>
             <Button
               onClick={handleSaveScope}
-              disabled={savingScope || !scopeTarget?.documents_write}
+              // Enabled when EITHER half is editable. Gating on
+              // `documents_write` alone made the agent list unsaveable on every
+              // chat-only key — which is most of them.
+              disabled={
+                savingScope ||
+                (!!scopeTarget?.all_agents && !scopeTarget?.documents_write)
+              }
             >
               {savingScope ? <Loader2Icon className="animate-spin" /> : null}
               Save scope

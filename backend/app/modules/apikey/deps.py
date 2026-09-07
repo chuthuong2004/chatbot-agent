@@ -35,10 +35,22 @@ async def require_api_key(
     return api_key
 
 
-async def resolve_agent_or_404(session: AsyncSession, agent_id: str) -> Agent:
-    """Parse ``agent_id`` and load the agent, raising a 404 for either an
-    invalid UUID or an unknown agent (same response either way — callers
-    shouldn't be able to distinguish "malformed id" from "doesn't exist")."""
+async def authorize_agent(session: AsyncSession, api_key: ApiKey, agent_id: str) -> Agent:
+    """Parse ``agent_id``, load the agent, and check **this key may use it**.
+
+    One 404 for every failure — malformed id, unknown agent, inactive agent, and
+    an agent outside the key's scope all answer the same, with the same body. A
+    distinct 403 for the last case would turn these endpoints into an agent
+    directory: a caller could enumerate which agent ids exist on the deployment
+    by watching the status code change.
+
+    Named ``authorize_agent`` rather than the old ``resolve_agent_or_404``, and
+    taking the key as a **required** argument, so a future endpoint on this
+    surface cannot resolve an agent *without* the check. The old name read like
+    a lookup, and it was one: all three public endpoints called it and none of
+    them checked scope, which is exactly how every valid key came to reach every
+    agent — including through the conversation-history read.
+    """
     try:
         agent_uuid = uuid.UUID(agent_id)
     except ValueError:
@@ -48,6 +60,8 @@ async def resolve_agent_or_404(session: AsyncSession, agent_id: str) -> Agent:
     except agent_service.AgentNotFoundError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent not found")
     if not agent.is_active:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent not found")
+    if not service.key_may_use_agent(api_key, agent.id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent not found")
     return agent
 
